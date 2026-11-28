@@ -1,4 +1,4 @@
-// diff-speed-01: a faster drop-in for makefun-diff 1.0.0.
+// diff-speed-01 v2: a faster drop-in for makefun-diff 1.0.0.
 //
 // run(input) returns make.fun's own patch of { old, new }, exactly as
 // makefun-diff 1.0.0 returns it: the common prefix of lines is kept, then the
@@ -6,19 +6,18 @@
 // make.fun's tie-break (a deletion wins over an insertion when both reach the
 // same point), rendered as hunks with 3 kept lines of context either side.
 //
-// It is faster than the reference because it never builds the reference's
-// heap object per diagonal and linked list per component. Instead it
-//   - interns every line to a small integer, so the whole search compares
-//     integers instead of strings;
-//   - runs Myers on those integers with one flat Int32Array of furthest
-//     points: row d starts at index d*(d+2) and holds its entries
-//     between two UNREACHED sentinels, so the two (d-1) diagonals a
-//     step extends are always the two entries beside the read pointer
-//     and no edge test is needed; two diagonals run per loop turn;
-//   - rebuilds the edit script by walking those rows back down, using the
-//     same candidate rule the forward search used, so the script it finds
-//     is the same one the forward search found first;
-//   - renders the patch with the same hunk rule as the reference.
+// Speed over v1 (same search, same script, same output) comes from removing
+// work around the search rather than changing it:
+//   - the line strings for the patch are rebuilt from the split parts only
+//     when a hunk actually prints them, instead of concatenating one string
+//     per line of both texts up front;
+//   - the furthest-points array is one module-level scratch buffer, grown as
+//     needed and reused across cases, instead of a fresh 64 MiB zeroed array
+//     per case;
+//   - each snake walks with distinct end sentinels on the two integer
+//     arrays, so the loop tests only equality, four lines at a time, with
+//     no bounds test per step, and the walk is inlined at each of its four
+//     call sites instead of paying a closure call per diagonal.
 //
 // A text is cut after every "\n" (a "\r" is part of its line) and a last line
 // with no "\n" is a line too; two lines are equal only when they are the same
@@ -26,7 +25,8 @@
 // kinds apart with two maps: one for lines that end in "\n", one for the
 // single last line that does not.
 //
-// Nothing is kept from one case to the next: every call interns its own
+// Nothing is kept from one case to the next except the scratch buffer, which
+// every call rewrites in full before reading: every call interns its own
 // texts, searches, and renders from scratch.
 
 const KEEP = 0;
@@ -40,11 +40,38 @@ const CONTEXT = 3;
  *  old lines consumed, 0 and up, so -1 can never be a real one. */
 const UNREACHED = -1;
 
+/** End sentinels for the snake walk: distinct from every interned id (0 and
+ *  up) and from each other, so a snake stops exactly when either side runs
+ *  out of lines. */
+const END_A = -2;
+const END_B = -3;
+
 /**
- * Both texts interned into one id space: { ids, lines, n } per text, where
- * ids holds one small integer per line and lines the line itself, newline
- * included when the line had one. Lines equal as code units share an id,
- * and only then.
+ * The furthest-points scratch: one flat Int32Array, grown by doubling and
+ * reused across calls. Every myersRuns call writes each row it reads before
+ * reading it, so reuse never leaks a previous case into this one.
+ */
+let V = new Int32Array(1 << 20);
+let Vcap = 1 << 20;
+function ensureV(need) {
+  if (need <= Vcap) return;
+  let nextCap = Vcap;
+  while (nextCap < need) nextCap *= 2;
+  // Copy: rows written earlier in THIS call are read back by the
+  // backtrack, so growth must keep them. Growth happens only until the
+  // buffer first reaches the largest case; later calls reuse it as-is.
+  const grown = new Int32Array(nextCap);
+  grown.set(V);
+  V = grown;
+  Vcap = nextCap;
+}
+
+/**
+ * Both texts interned into one id space: { ids, parts, n } per text, where
+ * ids holds one small integer per line and parts the text split on "\n".
+ * Lines equal as code units share an id, and only then. The patch's line
+ * strings are rebuilt from parts at render time; nothing is concatenated
+ * here.
  */
 function internPair(oldText, newText) {
   const withNewline = new Map();
@@ -55,7 +82,6 @@ function internPair(oldText, newText) {
     const last = parts.length - 1;
     const n = last + (parts[last] !== '' ? 1 : 0);
     const ids = new Int32Array(n);
-    const lines = new Array(n);
     for (let i = 0; i < last; i++) {
       const part = parts[i];
       let id = withNewline.get(part);
@@ -64,7 +90,6 @@ function internPair(oldText, newText) {
         withNewline.set(part, id);
       }
       ids[i] = id;
-      lines[i] = part + '\n';
     }
     if (parts[last] !== '') {
       const part = parts[last];
@@ -74,11 +99,16 @@ function internPair(oldText, newText) {
         bare.set(part, id);
       }
       ids[last] = id;
-      lines[last] = part;
     }
-    return { ids, lines, n };
+    return { ids, parts, n };
   };
   return [intern(oldText), intern(newText)];
+}
+
+/** The line at index i of a split text, newline included when it had one. */
+function lineAt(parts, i) {
+  const last = parts.length - 1;
+  return i < last ? parts[i] + '\n' : parts[i];
 }
 
 /**
@@ -86,34 +116,24 @@ function internPair(oldText, newText) {
  * order: the runs of Myers's greedy search over the two integer arrays,
  * with make.fun's tie-break. A and B are the lines left after the common
  * prefix and suffix were trimmed, so their first lines differ (unless one
- * side is empty) and the opening snake is empty.
+ * side is empty) and the opening snake is empty. A and B are extended here
+ * with one distinct end sentinel each, so the snake loop needs no bounds
+ * test; the sentinels are never read as real lines.
  */
 function myersRuns(A, B, N, M) {
-  // The furthest points, one padded row per d: row d starts at d*(d+2)
-  // and holds its 2d + 1 entries at offsets 1..d + 1, with UNREACHED
-  // sentinels at offsets 0 and d + 2, so the two (d-1) diagonals a step
-  // extends are always the two entries beside the read pointer. The
-  // array starts big enough for the cases this contest draws (D under
-  // 4095 needs no growth at all) and doubles when it must.
-  let cap = 1 << 24;
-  let V = new Int32Array(cap);
-  const ensure = (need) => {
-    if (need <= cap) return;
-    let nextCap = cap;
-    while (nextCap < need) nextCap *= 2;
-    const grown = new Int32Array(nextCap);
-    grown.set(V);
-    V = grown;
-    cap = nextCap;
-  };
+  // The search arrays with their end sentinels.
+  const X = new Int32Array(N + 1);
+  X.set(A);
+  X[N] = END_A;
+  const Y = new Int32Array(M + 1);
+  Y.set(B);
+  Y[M] = END_B;
 
   // d = 0: the opening snake from the first lines.
   let x = 0;
-  let y = 0;
-  while (x < N && y < M && A[x] === B[y]) {
-    x++;
-    y++;
-  }
+  while (x + 3 <= N && x + 3 <= M && X[x] === Y[x] && X[x + 1] === Y[x + 1] && X[x + 2] === Y[x + 2] && X[x + 3] === Y[x + 3]) x += 4;
+  while (X[x] === Y[x]) x++;
+  let y = x;
   V[1] = x;
   V[0] = UNREACHED;
   V[2] = UNREACHED;
@@ -124,7 +144,7 @@ function myersRuns(A, B, N, M) {
   for (let d = 1; d <= N + M; d++) {
     const rb = d * (d + 2);
     const pb = (d - 1) * (d + 1);
-    ensure(rb + 2 * d + 3);
+    ensureV(rb + 2 * d + 3);
     V[rb] = UNREACHED;
     V[rb + d + 2] = UNREACHED;
     const W = V;
@@ -151,12 +171,9 @@ function myersRuns(A, B, N, M) {
           // both reach one point: a deletion consumes one more old line,
           // an insertion leaves the count where it was.
           let xx = canDel && (!canIns || prevDel + 1 >= prevIns) ? prevDel + 1 : prevIns;
-          // The snake: every run of lines equal in both, as far as it goes.
           let yy = xx - k;
-          while (xx < N && yy < M && A[xx] === B[yy]) {
-            xx++;
-            yy++;
-          }
+          while (xx + 3 <= N && yy + 3 <= M && X[xx] === Y[yy] && X[xx + 1] === Y[yy + 1] && X[xx + 2] === Y[yy + 2] && X[xx + 3] === Y[yy + 3]) { xx += 4; yy += 4; }
+          while (X[xx] === Y[yy]) { xx++; yy++; }
           W[wp] = xx;
           if (xx === N && yy === M) {
             D = d;
@@ -180,10 +197,8 @@ function myersRuns(A, B, N, M) {
         } else {
           let xx = canDel && (!canIns || prevDel + 1 >= prevIns) ? prevDel + 1 : prevIns;
           let yy = xx - k;
-          while (xx < N && yy < M && A[xx] === B[yy]) {
-            xx++;
-            yy++;
-          }
+          while (xx + 3 <= N && yy + 3 <= M && X[xx] === Y[yy] && X[xx + 1] === Y[yy + 1] && X[xx + 2] === Y[yy + 2] && X[xx + 3] === Y[yy + 3]) { xx += 4; yy += 4; }
+          while (X[xx] === Y[yy]) { xx++; yy++; }
           W[wp] = xx;
           if (xx === N && yy === M) {
             D = d;
@@ -207,10 +222,8 @@ function myersRuns(A, B, N, M) {
       } else {
         let xx = canDel && (!canIns || prevDel + 1 >= prevIns) ? prevDel + 1 : prevIns;
         let yy = xx - k;
-        while (xx < N && yy < M && A[xx] === B[yy]) {
-          xx++;
-          yy++;
-        }
+        while (xx + 3 <= N && yy + 3 <= M && X[xx] === Y[yy] && X[xx + 1] === Y[yy + 1] && X[xx + 2] === Y[yy + 2] && X[xx + 3] === Y[yy + 3]) { xx += 4; yy += 4; }
+        while (X[xx] === Y[yy]) { xx++; yy++; }
         W[wp] = xx;
         if (xx === N && yy === M) {
           D = d;
@@ -366,8 +379,8 @@ export function run(input) {
   }
 
   const out = [`makefun-diff/1 old=${n} new=${m} hunks=${hunks.length} deleted=${deleted} inserted=${inserted}\n`];
-  const oldLines = a.lines;
-  const newLines = b.lines;
+  const oldParts = a.parts;
+  const newParts = b.parts;
   for (const h of hunks) {
     const first = h[0];
     const last = h[h.length - 1];
@@ -379,12 +392,12 @@ export function run(input) {
     out.push(`@ ${oldStart + 1} ${oldEnd - oldStart} ${newStart + 1} ${newEnd - newStart}\n`);
     let at = oldStart;
     for (const c of h) {
-      for (; at < c.o; at++) out.push(written('=', oldLines[at]));
-      for (let i = 0; i < c.dels; i++) out.push(written('-', oldLines[c.o + i]));
-      for (let i = 0; i < c.ins; i++) out.push(written('+', newLines[c.p + i]));
+      for (; at < c.o; at++) out.push(written('=', lineAt(oldParts, at)));
+      for (let i = 0; i < c.dels; i++) out.push(written('-', lineAt(oldParts, c.o + i)));
+      for (let i = 0; i < c.ins; i++) out.push(written('+', lineAt(newParts, c.p + i)));
       at = c.o + c.dels;
     }
-    for (; at < oldEnd; at++) out.push(written('=', oldLines[at]));
+    for (; at < oldEnd; at++) out.push(written('=', lineAt(oldParts, at)));
   }
   return out.join('');
 }
