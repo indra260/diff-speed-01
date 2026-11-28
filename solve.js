@@ -6,6 +6,15 @@
 // make.fun's tie-break (a deletion wins over an insertion when both reach the
 // same point), rendered as hunks with 3 kept lines of context either side.
 //
+// v4 (same search, same script, same output again) removes work inside
+// the search's step: every snake first answers a single equality test —
+// most snakes are empty, and the test keeps the bounds arithmetic (one
+// remaining-length limit for the four-at-a-time walk) inside the snakes
+// that are not; each diagonal's insertion furthest point is carried in a
+// local as the next diagonal's deletion point instead of being read back
+// from the previous row; and the two search arrays are module-level
+// scratch, grown and reused like the furthest-points buffer.
+//
 // Speed over v1 (same search, same script, same output) comes from removing
 // work around the search rather than changing it:
 //   - the line strings for the patch are rebuilt from the split parts only
@@ -120,19 +129,41 @@ function lineAt(parts, i) {
  * with one distinct end sentinel each, so the snake loop needs no bounds
  * test; the sentinels are never read as real lines.
  */
+/** The search arrays' scratch, grown as needed and reused across calls
+ *  like V: only the first N + 1 / M + 1 entries are live in a call, and
+ *  every live entry is written before it is read. */
+let Xbuf = new Int32Array(1 << 16);
+let Ybuf = new Int32Array(1 << 16);
+
 function myersRuns(A, B, N, M) {
   // The search arrays with their end sentinels.
-  const X = new Int32Array(N + 1);
+  if (Xbuf.length < N + 1) {
+    let cap = Xbuf.length;
+    while (cap < N + 1) cap *= 2;
+    Xbuf = new Int32Array(cap);
+  }
+  if (Ybuf.length < M + 1) {
+    let cap = Ybuf.length;
+    while (cap < M + 1) cap *= 2;
+    Ybuf = new Int32Array(cap);
+  }
+  const X = Xbuf;
   X.set(A);
   X[N] = END_A;
-  const Y = new Int32Array(M + 1);
+  const Y = Ybuf;
   Y.set(B);
   Y[M] = END_B;
 
-  // d = 0: the opening snake from the first lines.
+  // d = 0: the opening snake from the first lines. One equality test
+  // first: most snakes are empty, and it keeps the bounds arithmetic
+  // (a single remaining-length limit) inside the runs that are not.
   let x = 0;
-  while (x + 3 <= N && x + 3 <= M && X[x] === Y[x] && X[x + 1] === Y[x + 1] && X[x + 2] === Y[x + 2] && X[x + 3] === Y[x + 3]) x += 4;
-  while (X[x] === Y[x]) x++;
+  if (X[0] === Y[0]) {
+    x++;
+    let lim = Math.min(N, M) - x;
+    while (lim >= 4 && X[x] === Y[x] && X[x + 1] === Y[x + 1] && X[x + 2] === Y[x + 2] && X[x + 3] === Y[x + 3]) { x += 4; lim -= 4; }
+    while (X[x] === Y[x]) x++;
+  }
   let y = x;
   V[1] = x;
   V[0] = UNREACHED;
@@ -144,7 +175,7 @@ function myersRuns(A, B, N, M) {
   for (let d = 1; d <= N + M; d++) {
     const rb = d * (d + 2);
     const pb = (d - 1) * (d + 1);
-    ensureV(rb + 2 * d + 3);
+    if (rb + 2 * d + 3 > Vcap) ensureV(rb + 2 * d + 3);
     V[rb] = UNREACHED;
     V[rb + d + 2] = UNREACHED;
     const W = V;
@@ -154,14 +185,19 @@ function myersRuns(A, B, N, M) {
     let done = false;
     // Two diagonals per iteration; a lone tail diagonal, if any, runs
     // alone. pp, wp and k advance by one per diagonal, always in step.
+    // Each diagonal's prevIns is the next one's prevDel (the same
+    // previous-row slot), so it is carried in a local instead of being
+    // read back from the row.
     let j = 0;
+    let carry = W[pp];
     while (j + 1 <= d && !done) {
       {
         // The two (d-1) diagonals this one extends: k - 1 by a deletion,
         // k + 1 by an insertion. A move past either text's end is no
         // candidate, and a diagonal no path reached is none either.
-        const prevDel = W[pp];
+        const prevDel = carry;
         const prevIns = W[pp + 1];
+        carry = prevIns;
         const canDel = prevDel !== UNREACHED && prevDel < N;
         const canIns = prevIns !== UNREACHED && prevIns - k - 1 < M;
         if (!canDel && !canIns) {
@@ -172,8 +208,12 @@ function myersRuns(A, B, N, M) {
           // an insertion leaves the count where it was.
           let xx = canDel && (!canIns || prevDel + 1 >= prevIns) ? prevDel + 1 : prevIns;
           let yy = xx - k;
-          while (xx + 3 <= N && yy + 3 <= M && X[xx] === Y[yy] && X[xx + 1] === Y[yy + 1] && X[xx + 2] === Y[yy + 2] && X[xx + 3] === Y[yy + 3]) { xx += 4; yy += 4; }
-          while (X[xx] === Y[yy]) { xx++; yy++; }
+          if (X[xx] === Y[yy]) {
+            xx++; yy++;
+            let lim = Math.min(N - xx, M - yy);
+            while (lim >= 4 && X[xx] === Y[yy] && X[xx + 1] === Y[yy + 1] && X[xx + 2] === Y[yy + 2] && X[xx + 3] === Y[yy + 3]) { xx += 4; yy += 4; lim -= 4; }
+            while (X[xx] === Y[yy]) { xx++; yy++; }
+          }
           W[wp] = xx;
           if (xx === N && yy === M) {
             D = d;
@@ -188,8 +228,9 @@ function myersRuns(A, B, N, M) {
       j++;
       if (done) break;
       {
-        const prevDel = W[pp];
+        const prevDel = carry;
         const prevIns = W[pp + 1];
+        carry = prevIns;
         const canDel = prevDel !== UNREACHED && prevDel < N;
         const canIns = prevIns !== UNREACHED && prevIns - k - 1 < M;
         if (!canDel && !canIns) {
@@ -197,8 +238,12 @@ function myersRuns(A, B, N, M) {
         } else {
           let xx = canDel && (!canIns || prevDel + 1 >= prevIns) ? prevDel + 1 : prevIns;
           let yy = xx - k;
-          while (xx + 3 <= N && yy + 3 <= M && X[xx] === Y[yy] && X[xx + 1] === Y[yy + 1] && X[xx + 2] === Y[yy + 2] && X[xx + 3] === Y[yy + 3]) { xx += 4; yy += 4; }
-          while (X[xx] === Y[yy]) { xx++; yy++; }
+          if (X[xx] === Y[yy]) {
+            xx++; yy++;
+            let lim = Math.min(N - xx, M - yy);
+            while (lim >= 4 && X[xx] === Y[yy] && X[xx + 1] === Y[yy + 1] && X[xx + 2] === Y[yy + 2] && X[xx + 3] === Y[yy + 3]) { xx += 4; yy += 4; lim -= 4; }
+            while (X[xx] === Y[yy]) { xx++; yy++; }
+          }
           W[wp] = xx;
           if (xx === N && yy === M) {
             D = d;
@@ -222,8 +267,12 @@ function myersRuns(A, B, N, M) {
       } else {
         let xx = canDel && (!canIns || prevDel + 1 >= prevIns) ? prevDel + 1 : prevIns;
         let yy = xx - k;
-        while (xx + 3 <= N && yy + 3 <= M && X[xx] === Y[yy] && X[xx + 1] === Y[yy + 1] && X[xx + 2] === Y[yy + 2] && X[xx + 3] === Y[yy + 3]) { xx += 4; yy += 4; }
-        while (X[xx] === Y[yy]) { xx++; yy++; }
+        if (X[xx] === Y[yy]) {
+          xx++; yy++;
+          let lim = Math.min(N - xx, M - yy);
+          while (lim >= 4 && X[xx] === Y[yy] && X[xx + 1] === Y[yy + 1] && X[xx + 2] === Y[yy + 2] && X[xx + 3] === Y[yy + 3]) { xx += 4; yy += 4; lim -= 4; }
+          while (X[xx] === Y[yy]) { xx++; yy++; }
+        }
         W[wp] = xx;
         if (xx === N && yy === M) {
           D = d;
